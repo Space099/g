@@ -4,16 +4,22 @@
 #   Play-MyPC.cmd                 check, then play
 #   Play-MyPC.cmd -Check          only the checks and the command, nothing started
 #   Play-MyPC.cmd -Setup          ask for the folders again
-#   Play-MyPC.cmd -FrameGen 0     no frame generation (default: 2 on RTX 40 and 50 when it can work)
+#   Play-MyPC.cmd -Preload        build every shader before the game starts (long, once per darner.exe and driver)
+#   Play-MyPC.cmd -FrameGen 2     DLSS frame generation x2 (default: on for RTX 40/50 with 10 GB or more)
 #   Play-MyPC.cmd -ForceSeriesS   the lighter Series S profile whatever the card
+#   Play-MyPC.cmd -Force          start even with little free disk space or another darner.exe running
 #
 # What it does NOT do: it downloads nothing, changes no Windows setting and writes no registry key. It
-# reads the card (nvidia-smi), RAM, Windows build, the hardware GPU scheduling flag and free disk space.
-# It writes one file, mypc.settings.txt, beside itself (your two folders). Everything darner.exe writes
-# (settings, logs, caches, saves) goes under DataDir via DARNER_HOME, so nothing lands on the system drive.
+# reads the card (nvidia-smi), RAM and its speed, Windows build and commit, the hardware GPU scheduling
+# flag, the power plan and free disk space. It writes one file, mypc.settings.txt, beside itself (your two
+# folders). Everything darner.exe writes (settings, logs, caches, saves) goes under DataDir via
+# DARNER_HOME, so nothing lands on the system drive.
+#
+# Every DARNER_* switch it sets is documented in README.md and docs/rig-launcher.md of this folder.
 param(
     [switch]$Check,
     [switch]$Setup,
+    [switch]$Preload,
     [switch]$ForceSeriesS,
     [int]$FrameGen = -1,
     [switch]$Force,
@@ -55,7 +61,12 @@ if (-not $exe) { Fail 'darner.exe not found beside this folder, in target\releas
 
 # --- The PC ----------------------------------------------------------------------------------------------
 $build = [Environment]::OSVersion.Version.Build
+$os = Get-CimInstance Win32_OperatingSystem
 $ramGiB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+$commitFreeGiB = [math]::Round($os.FreeVirtualMemory / 1MB, 1)     # KB -> GiB: free commit (RAM + page file)
+$commitLimitGiB = [math]::Round($os.TotalVirtualMemorySize / 1MB, 1)
+$ramSpeed = (Get-CimInstance Win32_PhysicalMemory | Measure-Object -Property ConfiguredClockSpeed -Maximum).Maximum
+$threads = [Environment]::ProcessorCount
 $gpuName = ''; $vramMiB = 0
 $smi = Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue
 if ($smi) {
@@ -65,6 +76,7 @@ if ($smi) {
 if (-not $gpuName) { Warn 'no NVIDIA card found through nvidia-smi: this fork is built and tested on NVIDIA only.'; $gpuName = 'unknown' }
 $hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode -eq 2
 $series = if ($gpuName -match 'RTX\s*(\d)0\d\d') { [int]$Matches[1] } else { 0 }   # 2, 3, 4, 5 = RTX 20, 30, 40, 50
+$plan = (powercfg /getactivescheme 2>$null | Out-String)
 
 function FreeGiB([string]$path) {
     $full = [IO.Path]::GetFullPath($path)
@@ -75,7 +87,8 @@ function FreeGiB([string]$path) {
 $dataFree = FreeGiB $cfg.DataDir
 $gameFree = FreeGiB (Split-Path -Parent $cfg.GameExe)
 
-Say "GPU: $gpuName, $([math]::Round($vramMiB / 1024, 1)) GiB    RAM: $ramGiB GB    Windows build: $build    Hardware GPU scheduling: $(if ($hags) { 'on' } else { 'off' })"
+Say "GPU: $gpuName, $([math]::Round($vramMiB / 1024, 1)) GiB    CPU threads: $threads    RAM: $ramGiB GB$(if ($ramSpeed) { " at $ramSpeed MT/s" })    Windows build: $build"
+Say "Hardware GPU scheduling: $(if ($hags) { 'on' } else { 'off' })    Commit free: $commitFreeGiB of $commitLimitGiB GiB"
 if ($null -ne $dataFree) { Say "Free space: data drive $dataFree GiB; game drive $gameFree GiB" }
 
 # --- Checks ----------------------------------------------------------------------------------------------
@@ -86,14 +99,39 @@ if ($null -ne $dataFree) {
     if ($dataFree -lt 25) { Warn "$dataFree GiB free for caches and the first-start shader build: it may fill the drive." }
 }
 if ($build -lt 22000) { Say 'Windows 10: darner.exe will offer Microsoft''s newer D3D12 runtime on the first start (your choice).' 'Yellow' }
+if ($ramSpeed -and $ramSpeed -le 3000) { Warn "RAM runs at $ramSpeed MT/s. The layer is CPU-bound: check that XMP/DOCP is on in the BIOS (rated speed)." }
+if ($plan -match 'a1841308-3541-4fab-bc81-f71556f20b4a') { Warn 'Windows power plan is "Power saver": switch to Balanced or High performance.' }
+# A darner.exe left behind (the F1 SAVE AND RESTART can leave one without a window) holds its memory and a lock on the cache.
+$left = @(Get-Process darner -ErrorAction SilentlyContinue)
+if ($left.Count -gt 0) {
+    $ids = ($left | ForEach-Object { $_.Id }) -join ', '
+    if (-not $Force) { Fail "darner.exe is already running (process $ids). Close it, or end it in Task Manager if it has no window. -Force starts anyway." }
+    Warn "darner.exe already running (process $ids): starting anyway."
+}
+
+# --- Memory switches (documented in README.md; defaults of darner.exe are kept unless a limit applies) -----
+$sets = [ordered]@{}
+# Shader builder threads: the layer takes three quarters of the threads. Fewer when Windows has little commit left
+# (docs/rig-launcher.md: 4 under 32 GB free, 2 under 26 GB; the 32 GB reports ran out while pipelines were built).
+if ($commitFreeGiB -lt 26) { $sets['DARNER_PIPELINE_WORKERS'] = 2 }
+elseif ($commitFreeGiB -lt 32) { $sets['DARNER_PIPELINE_WORKERS'] = 4 }
+if ($commitFreeGiB -lt 32) { Warn "only $commitFreeGiB GiB of commit free: shader builders limited to $($sets['DARNER_PIPELINE_WORKERS']). A bigger page file (RAM + 32 GB) is a change only you can make (sysdm.cpl, then restart)." }
+# A card of 8 GB or less: aim for a little under its size so Windows and other programs keep room (README: VIDEO MEMORY LIMIT).
+if ($vramMiB -gt 0 -and $vramMiB -le 8704) { $sets['DARNER_VRAM_BUDGET_MB'] = [math]::Max(2048, $vramMiB - 1024) }
+# A 16 GB card: the default texture room keeps a fifth of the budget for frame generation, sized for 12 GB; 84 % gives
+# the rest to textures (docs/rig-launcher.md, measured on an RTX 4080).
+if ($vramMiB -ge 15000) { $sets['DARNER_TEXTURE_ROOM_PERCENT'] = 84 }
+if (-not $env:DARNER_SHADER_CACHE_DAYS) { $sets['DARNER_SHADER_CACHE_DAYS'] = 14 }   # drops shaders unused for 14 days
 
 # --- Profile ---------------------------------------------------------------------------------------------
 $small = $ForceSeriesS -or ($vramMiB -gt 0 -and $vramMiB -lt 12000) -or ($series -ge 2 -and $series -le 3)
 $fg = $FrameGen
 if ($fg -lt 0) {
     $fg = 0
-    if ($series -ge 4) {
+    if ($series -ge 4 -and $vramMiB -ge 10000) {
         if ($hags) { $fg = 2 } else { Warn 'DLSS frame generation needs Windows hardware GPU scheduling (Settings > System > Display > Graphics > default graphics settings), then a restart. Frame generation left off.' }
+    } elseif ($series -ge 4) {
+        Say 'Frame generation is off by default on a card under 10 GB (it needs about 2 GB of video memory). Try it with -FrameGen 2 once the game is stable.' 'Yellow'
     }
 }
 if ($fg -gt 2 -and $series -lt 5) { Warn "frame generation x$fg needs an RTX 50; using 2."; $fg = 2 }
@@ -103,18 +141,19 @@ $cli = @('play', $cfg.GameExe)
 if ($small) { $cli += '--series-s' }
 $cli += @('--res', '1440', '--dlss', 'quality')
 if ($fg -ge 2) { $cli += @('--framegen', "$fg") }
+if ($Preload) { $cli += '--preload' }
 if ($Extra) { $cli += $Extra }
-Say "Profile: $(if ($small) { 'Series S (lighter: 8 GB cards, RTX 20 and 30)' } else { 'Series X' }), 1440p, DLSS Quality, frame generation $(if ($fg -ge 2) { "x$fg" } else { 'off' })" 'Cyan'
+Say "Profile: $(if ($small) { 'Series S (lighter: under 12 GB, RTX 20 and 30)' } else { 'Series X' }), 1440p, DLSS Quality, frame generation $(if ($fg -ge 2) { "x$fg" } else { 'off' })" 'Cyan'
 
 # --- Environment: everything of darner.exe stays under DataDir --------------------------------------------
 New-Item -ItemType Directory -Force -Path $cfg.DataDir | Out-Null
 $env:DARNER_HOME = $cfg.DataDir
-if (-not $env:DARNER_SHADER_CACHE_DAYS) { $env:DARNER_SHADER_CACHE_DAYS = '14' }   # drops shaders unused for 14 days
+foreach ($k in $sets.Keys) { Set-Item -Path "Env:$k" -Value ([string]$sets[$k]) }
 
 Say "Command: `"$exe`" $($cli -join ' ')"
-Say "DARNER_HOME=$($env:DARNER_HOME)  DARNER_SHADER_CACHE_DAYS=$($env:DARNER_SHADER_CACHE_DAYS)"
+Say ("Environment: DARNER_HOME=$($env:DARNER_HOME) " + (($sets.Keys | ForEach-Object { "$_=$($sets[$_])" }) -join ' '))
 if ($Check) { Say 'Check only: nothing started.' 'Green'; exit 0 }
 
-Say 'First start of each version builds shaders (about 14 fps, then the game restarts by itself after ~20 s). This is normal.'
+if (-not $Preload) { Say 'First start of each version builds shaders (about 14 fps, then the game restarts by itself after ~20 s). This is normal; -Preload does it before the game.' }
 & $exe @cli
 exit $LASTEXITCODE
