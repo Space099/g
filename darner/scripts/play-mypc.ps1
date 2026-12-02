@@ -4,6 +4,7 @@
 #   Play-MyPC.cmd                 check, then play
 #   Play-MyPC.cmd -Check          only the checks and the command, nothing started
 #   Play-MyPC.cmd -Setup          ask for the folders again
+#   Play-MyPC.cmd -LowRam         keep less memory after use (DARNER_KEEP_FREED=0, 4 shader builders): less RAM, more re-work
 #   Play-MyPC.cmd -Preload        build every shader before the game starts (long, once per darner.exe and driver)
 #   Play-MyPC.cmd -FrameGen 2     DLSS frame generation x2 (default: on for RTX 40/50 with 10 GB or more)
 #   Play-MyPC.cmd -ForceSeriesS   the lighter Series S profile whatever the card
@@ -20,6 +21,7 @@ param(
     [switch]$Check,
     [switch]$Setup,
     [switch]$Preload,
+    [switch]$LowRam,
     [switch]$ForceSeriesS,
     [int]$FrameGen = -1,
     [switch]$Force,
@@ -121,6 +123,15 @@ if ($vramMiB -gt 0 -and $vramMiB -le 8704) { $sets['DARNER_VRAM_BUDGET_MB'] = [m
 # A 16 GB card: the default texture room keeps a fifth of the budget for frame generation, sized for 12 GB; 84 % gives
 # the rest to textures (docs/rig-launcher.md, measured on an RTX 4080).
 if ($vramMiB -ge 15000) { $sets['DARNER_TEXTURE_ROOM_PERCENT'] = 84 }
+# -LowRam: with plenty of free RAM darner.exe keeps freed texture staging buffers, windows of title memory and the
+# mapped pipeline library for 5 minutes; DARNER_KEEP_FREED=0 lets them go after 2 to 10 s (host.rs, keep_freed). Costs: uploads
+# done again, so more CPU and possible stutter. Not measured on this PC. Fewer shader builders also lowers the peak
+# while pipelines are made, and slows a fresh cache.
+if ($LowRam) {
+    $sets['DARNER_KEEP_FREED'] = 0
+    if (-not $sets.Contains('DARNER_PIPELINE_WORKERS')) { $sets['DARNER_PIPELINE_WORKERS'] = 4 }
+    Say 'Low-RAM mode: freed memory is given back after seconds, not minutes; 4 shader builders. Compare the F3 panel with and without.' 'Yellow'
+}
 if (-not $env:DARNER_SHADER_CACHE_DAYS) { $sets['DARNER_SHADER_CACHE_DAYS'] = 14 }   # drops shaders unused for 14 days
 
 # --- Profile ---------------------------------------------------------------------------------------------
