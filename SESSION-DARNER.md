@@ -5,9 +5,9 @@ Date : 2026-12-02. Branche de travail : `ccr-16a81403-xp0yum` (dépôt `space099
 ## 1. De quoi s'agit-il
 
 - **Darner** : émulateur Xbox Series X|S pour Windows, en Rust, GPL-3.0. Il exécute le code du jeu nativement et émule le système et le GPU. Un seul jeu fonctionne, d'après le README.
-- Archive reçue : `Darner-v2026.12.01.02.zip` (529 fichiers). C'est du **code source**, sans `darner.exe`.
+- Première archive : `Darner-v2026.12.01.02.zip` (529 fichiers, commit `a7d321b1…`). Deuxième archive, plus récente : `Darner-main.zip` (542 fichiers, commit `6ff7e83a…`). Ce sont des **sources**, sans `darner.exe`. **Le dossier `darner/` de la branche contient maintenant la deuxième (la plus récente).**
 - Le hash `58f8193e…3c29` que tu as donné ne correspond à aucun fichier de l'archive. **Je n'ai pas pu identifier ce `darner.exe`.**
-- Dépôt officiel indiqué par le README : `codeberg.org/TrustNo1-Coder/Darner`. **Je n'ai pas pu le télécharger** (hôte bloqué pour la session). Je n'ai donc pas pu vérifier que l'archive est identique à l'original.
+- Dépôt officiel : la première archive pointe vers `codeberg.org/TrustNo1-Coder/Darner`, la plus récente vers `codefloe.com/TrustNo1/Darner`. **Je n'ai pu télécharger ni l'un ni l'autre** (hôtes bloqués pour la session). Je n'ai donc pas pu vérifier que les archives sont identiques à l'original.
 
 ## 2. Relecture de sécurité (code source, sans exécution)
 
@@ -19,7 +19,8 @@ Rien de malveillant trouvé. Relecture ciblée, pas ligne par ligne.
 | `build.rs` | Bénins, pas de réseau |
 | Réseau du jeu | Coupé : connexions hors loopback refusées (`net.rs`) |
 | Réseau du programme | Aucun client HTTP. Les scripts PowerShell téléchargent des DLL NVIDIA, AMD, Microsoft après un « [Y/n] », vérifiées par hash et signature |
-| Télémétrie, mises à jour | Rien trouvé (recherche par mots-clés) |
+| Télémétrie | Rien trouvé (recherche par mots-clés) |
+| Mises à jour | **Absentes de la 1re archive. Dans la plus récente** : à chaque démarrage, `curl.exe` interroge `codefloe.com` (5 s max), activé par défaut. Désactivable avec `DARNER_UPDATE_CHECK=0` (le lanceur le fait). Le message indique de télécharger la nouvelle version sur un lien d'invitation `fluxer.gg/tvbi7U5D` (plateforme de discussion) : ne pas y prendre un exécutable sans vérification. |
 | Persistance, injection | Aucune clé `Run`, aucune tâche planifiée |
 | Modifications du jeu | Hooks par build, correctifs (visages, véhicules, ombres…), réécriture d'instructions propres à la console |
 | Licence du jeu | `xstore.rs` répond « licence valide » pour le paquet du jeu installé |
@@ -46,10 +47,12 @@ Sur la branche `ccr-16a81403-xp0yum` :
 | `e214d8b` | Sources de l'archive dans `darner/` (non modifiées) + `Play-MyPC.cmd` et `scripts/play-mypc.ps1` |
 | `df1844b` | Lanceur : profils pour cartes 8 et 16 Go, avertissements (RAM, alimentation, `darner.exe` déjà lancé), `-Preload` |
 | `7c1fde5` | Option `-LowRam` (`DARNER_KEEP_FREED=0`, 4 threads de shaders) |
+| `bbee585` | Ce fichier de résumé |
+| (suivant) | `darner/` remplacé par l'instantané `6ff7e83a…` ; le lanceur désactive le contrôle de mises à jour (`DARNER_UPDATE_CHECK=0`) |
 
 **Le lanceur n'a jamais été exécuté** (pas de PowerShell ici). Lance d'abord `Play-MyPC.cmd -Check`.
 
-Ce que fait `Play-MyPC.cmd` : lit le GPU, la RAM, Windows, l'espace libre ; fixe `DARNER_HOME` sur le dossier choisi ; choisit Series X ou S ; lance `darner.exe play`. Il ne télécharge rien et ne modifie aucun réglage Windows.
+Ce que fait `Play-MyPC.cmd` : lit le GPU, la RAM, Windows, l'espace libre ; fixe `DARNER_HOME` sur le dossier choisi ; coupe le contrôle de mises à jour ; choisit Series X ou S ; lance `darner.exe play`. Il ne télécharge rien et ne modifie aucun réglage Windows. Avec les sources récentes, j'ai seulement vérifié que les options et variables utilisées existent toujours, pas leur comportement.
 
 ## 5. Optimisation des shaders / de la RAM
 
@@ -62,18 +65,18 @@ Ce que fait `Play-MyPC.cmd` : lit le GPU, la RAM, Windows, l'espace libre ; fixe
 - Radicle **1.10.3** installé dans WSL (signature ED25519 vérifiée). Premier essai de téléchargement raté : redirection 307 non suivie (il faut `curl -L`).
 - `rad auth` fait. Dépôt **privé** `gtest` créé dans `~/darner` (branche `main`).
 - `rad sync` : « no candidate seeds » : normal, aucun pair autorisé. **Le dépôt n'existe que sur ton disque** : fais des sauvegardes de `~/darner` et de `~/.radicle/keys`.
-- Le dépôt Radicle contient la copie de l'archive, **pas** le dépôt Codeberg ni son historique.
+- Le dépôt Radicle (`~/darner`) contient la **première** archive, **pas** le dépôt officiel ni son historique, et pas l'instantané récent.
 
 ## 7. Bloqué ou non fait
 
-- `codeberg.org` et `radicle.xyz` bloqués pour la session (tu as refusé l'ajout d'un environnement réseau).
+- `codeberg.org`, `codefloe.com` et `radicle.xyz` bloqués pour la session (tu as refusé l'ajout d'un environnement réseau).
 - Accès à ton PC : `list_computer_folders` ne propose que deux dossiers (`SML`, `SwordMasterLegacy`), tous deux « non disponibles ». Aucun dossier Darner partagé. Pistes : mettre à jour l'app Claude de bureau, partager un dossier simple comme `C:\Darner`.
 - Non vérifié : le `darner.exe` de hash `58f8193e…`, l'identité de l'archive avec Codeberg, le lanceur, tout gain de performance.
 
 ## 8. Prochaines étapes
 
 1. `Play-MyPC.cmd -Check`, puis coller la sortie.
-2. Cloner `codeberg.org/TrustNo1-Coder/Darner` toi-même et comparer à `~/darner` (`diff -rq`).
+2. Cloner le dépôt officiel toi-même (`codefloe.com/TrustNo1/Darner`, ou Codeberg selon le README que tu suis) et comparer à tes archives (`diff -rq`).
 3. Calculer le hash de ton `darner.exe` (`Get-FileHash`) et le comparer à la release officielle.
 4. Compiler sous Windows : Rust + Visual Studio Build Tools, `cargo build --release --locked -p darner`.
 5. Lancer le jeu, relever F3 (RAM, VRAM, CPU) et F2 (ce qui limite les fps), avec et sans `-LowRam`.

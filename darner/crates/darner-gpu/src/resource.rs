@@ -960,6 +960,339 @@ pub(crate) fn casting_support() -> (bool, bool) {
     })
 }
 
+/// Whether a texture the title places over a texture shaders write, in
+/// another format of 32 bits a texel ([`alias_of`]), takes that texture's
+/// host copy instead of a host copy of its own that [`crate::texture::alias`]
+/// copies into (`DARNER_ALIAS_SHARE=1`; off by default, and only where the
+/// card has relaxed format casting).
+///
+/// The title packs HDR light as R9G9B9E5_SHAREDEXP into R32_UINT textures
+/// with compute shaders, which cannot store R9G9B9E5, and samples the same
+/// memory through R9G9B9E5 views. Two host textures and a copy between them
+/// through a buffer were 260 copies and 2.0 ms of card time a frame
+/// (Series X profile at 1440p, measured by the change's author on an RTX
+/// 5080). With this on, the texture shaders write is made castable to those
+/// formats ([`CASTABLE_32`], [`committed_castable`]) and the view's title
+/// texture holds the same host copy ([`shared_source`]): no copy at all.
+/// A list keeps its states by host copy (`HostList::transition` keys them by
+/// the copy's `Arc`), so a barrier for either title texture moves the one
+/// texture both name, and the next use of the other sees the state it left.
+/// The change's author ran `examples/cast_probe.rs` under the D3D12 debug
+/// layer and found the texture, both views and legacy barriers on it valid
+/// (RTX 5080, driver 621.40).
+///
+/// Windows 11 23H2 (builds 22631 and 22635; RTX 4070 on 621.40, RTX 5070 on
+/// 610.47, CodeFloe #226) reports relaxed casting and then removes the device
+/// (0x887A0001, invalid call) at the first such texture, 0.2-0.6 ms after it is
+/// made; builds 26200 and 26320 run it. So below [`SHARE_FROM_BUILD`] it stays
+/// off on Microsoft's Direct3D 12 (Wine's is vkd3d-proton: not held back);
+/// `DARNER_ALIAS_SHARE=force` turns it on there too.
+#[cfg(windows)]
+pub(crate) fn alias_share() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("DARNER_ALIAS_SHARE").unwrap_or_default();
+        let on = match asked.as_str() {
+            "force" => true,
+            "1" => {
+                let build = windows_build();
+                let held = !on_wine() && build.is_some_and(|b| b < SHARE_FROM_BUILD);
+                if held {
+                    tracing::info!(
+                        build = build.unwrap_or(0),
+                        "DARNER_ALIAS_SHARE stays off on this Windows build (#226: its Direct3D 12 removes the device at the first shared texture); DARNER_ALIAS_SHARE=force turns it on"
+                    );
+                }
+                !held
+            }
+            _ => false,
+        };
+        on && casting_support().1
+    })
+}
+
+/// The first Windows build [`alias_share`] runs on (24H2).
+#[cfg(windows)]
+pub(crate) const SHARE_FROM_BUILD: u32 = 26100;
+
+/// Windows' build number from `RtlGetVersion` (no compatibility shim changes it);
+/// `DARNER_WINDOWS_BUILD` stands in for it, as in the program's own check.
+#[cfg(windows)]
+pub(crate) fn windows_build() -> Option<u32> {
+    if let Some(build) = std::env::var("DARNER_WINDOWS_BUILD").ok().and_then(|v| v.trim().parse().ok()) {
+        return Some(build);
+    }
+    #[repr(C)]
+    struct OsVersionInfo {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        service_pack: [u16; 128],
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(info: *mut OsVersionInfo) -> i32;
+    }
+    let mut info = OsVersionInfo { size: size_of::<OsVersionInfo>() as u32, major: 0, minor: 0, build: 0, platform: 0, service_pack: [0; 128] };
+    // SAFETY: `info` is an OSVERSIONINFOW with its size set, as RtlGetVersion takes.
+    (unsafe { RtlGetVersion(&mut info) } == 0).then_some(info.build)
+}
+
+/// Whether this runs under Wine (Proton included): its ntdll exports `wine_get_version`.
+#[cfg(windows)]
+pub(crate) fn on_wine() -> bool {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    // SAFETY: ntdll is always loaded; the names are NUL-terminated literals.
+    unsafe {
+        GetModuleHandleW(windows::core::w!("ntdll.dll"))
+            .ok()
+            .is_some_and(|ntdll| GetProcAddress(ntdll, windows::core::s!("wine_get_version")).is_some())
+    }
+}
+
+/// The formats of 32 bits a texel that a host texture shaders write in one
+/// of them is made viewable in too ([`alias_share`]): R32_UINT, R32_SINT,
+/// R32_FLOAT and R9G9B9E5_SHAREDEXP.
+const CASTABLE_32: [u32; 4] = [42, 43, 41, 67];
+
+/// R32_TYPELESS: a host texture of this format is made castable too.
+const R32_TYPELESS: u32 = 39;
+
+/// R9G9B9E5_SHAREDEXP, which no card writes through unordered access.
+const R9G9B9E5: u32 = 67;
+
+/// Whether a host texture of host format `format`, resource flags `flags`
+/// and `samples` samples is one [`alias_share`] makes castable: one shaders
+/// write ([`CASTABLE_32`] or R32_TYPELESS, one sample).
+fn castable_kind(format: u32, flags: u32, samples: u32) -> bool {
+    const UNORDERED: u32 = 4;
+    flags & UNORDERED != 0 && samples <= 1 && (CASTABLE_32.contains(&format) || format == R32_TYPELESS)
+}
+
+/// The other formats a host texture of `format` ([`castable_kind`]) is made
+/// castable to.
+fn castable_others(format: u32) -> Vec<u32> {
+    CASTABLE_32.iter().copied().filter(|&f| f != format).collect()
+}
+
+/// Whether a host texture of format `own` made castable ([`castable_kind`])
+/// may be viewed in format `view`: a shader view in any of [`CASTABLE_32`],
+/// an unordered access view in any of them but R9G9B9E5 (which no card
+/// writes so).
+pub(crate) fn castable_to(own: u32, view: u32, unordered: bool) -> bool {
+    (CASTABLE_32.contains(&own) || own == R32_TYPELESS)
+        && CASTABLE_32.contains(&view)
+        && !(unordered && view == R9G9B9E5)
+}
+
+/// Whether title texture `view` (as the title describes it) may take the
+/// host copy of `source`, the texture shaders write that it lies over
+/// ([`alias_of`]): `view` is not written by shaders and is in one of
+/// [`CASTABLE_32`]; `source` is written by shaders; both are alike in
+/// dimension, size, layers and levels, of one sample. The host copy itself
+/// must be castable too ([`shared_source`]).
+fn may_share(view: &ResourceDesc, source: &ResourceDesc) -> bool {
+    const UNORDERED: u32 = 4;
+    let shape = |d: &ResourceDesc| (d.dimension, d.width, d.height, d.depth_or_array_size, d.mip_levels);
+    view.flags & UNORDERED == 0
+        && CASTABLE_32.contains(&pc_format(view.format))
+        && source.flags & UNORDERED != 0
+        && view.sample_count <= 1
+        && source.sample_count <= 1
+        && view.dimension != BUFFER
+        && shape(view) == shape(source)
+}
+
+/// The castable formats a host texture of description `d` (host formats)
+/// is made with: [`castable_kind`] with [`alias_share`] on; `None` otherwise
+/// (made as before).
+#[cfg(windows)]
+fn castable_formats(d: &ResourceDesc) -> Option<Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT>> {
+    (castable_kind(d.format, d.flags, d.sample_count) && alias_share()).then(|| {
+        castable_others(d.format)
+            .into_iter()
+            .map(|f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32))
+            .collect()
+    })
+}
+
+/// Marks a host texture made castable ([`committed_castable`]), so that the
+/// view checks (`descriptor::host`'s `fits`) can tell from the texture alone.
+#[cfg(windows)]
+const CASTABLE_MARK: windows::core::GUID = windows::core::GUID::from_u128(0x5f3c_2a71_9d4e_4b08_a6c1_0e7b_93d2_4f15);
+
+/// A committed texture of description `d` (host layout) with `castable` as
+/// further view formats, made in the common layout: with legacy barriers
+/// that is the common state, which its host copy starts in
+/// ([`hosted_with`]).
+///
+/// # Safety
+/// `d` has the host layout of `D3D12_RESOURCE_DESC`; `clear`, if given, that
+/// of `D3D12_CLEAR_VALUE`.
+#[cfg(windows)]
+unsafe fn committed_castable(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    heap: &windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES,
+    flags: windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAGS,
+    d: &ResourceDesc,
+    clear: Option<&[u32; 5]>,
+    castable: &[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT],
+    out: &mut Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+) -> windows::core::Result<()> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let device10: ID3D12Device10 = windows::core::Interface::cast(device)?;
+    // SAFETY: the caller's layout, checked by size above
+    // (`size_of::<ResourceDesc>() == 56`, that of `D3D12_RESOURCE_DESC`).
+    let plain = unsafe { &*std::ptr::from_ref(d).cast::<D3D12_RESOURCE_DESC>() };
+    let d1 = D3D12_RESOURCE_DESC1 {
+        Dimension: plain.Dimension,
+        Alignment: plain.Alignment,
+        Width: plain.Width,
+        Height: plain.Height,
+        DepthOrArraySize: plain.DepthOrArraySize,
+        MipLevels: plain.MipLevels,
+        Format: plain.Format,
+        SampleDesc: plain.SampleDesc,
+        Layout: plain.Layout,
+        Flags: plain.Flags,
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+    };
+    // SAFETY: the caller's layouts; the out pointer is ours.
+    unsafe {
+        device10.CreateCommittedResource3::<Option<&ID3D12ProtectedResourceSession>, ID3D12Resource>(
+            heap,
+            flags,
+            &d1,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            clear.map(|v| std::ptr::from_ref(v).cast()),
+            None,
+            Some(castable),
+            out,
+        )?;
+        if let Some(t) = out.as_ref() {
+            let one = 1u8;
+            t.SetPrivateData(&CASTABLE_MARK, 1, Some((&raw const one).cast()))?;
+        }
+    }
+    ALIAS_SHARE_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+/// Whether host texture `t` was made castable ([`committed_castable`]).
+/// Always false with [`alias_share`] off.
+#[cfg(windows)]
+pub(crate) fn is_castable(t: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    if !alias_share() {
+        return false;
+    }
+    let mut one = 0u8;
+    let mut size = 1u32;
+    // SAFETY: a live resource; one byte to fill.
+    unsafe { t.GetPrivateData(&CASTABLE_MARK, &mut size, Some((&raw mut one).cast())) }.is_ok() && one == 1
+}
+
+/// Whether host copy `host` is one two title textures may share
+/// ([`alias_share`]): such a copy is never parked in the PC's memory, moved
+/// or demoted (`park::may_move`, `demote::may_demote`), and never cut for
+/// `DARNER_TEXTURE_QUALITY` (the texture shaders write is not one the title
+/// fills, which the setting alone cuts, and a view that takes it skips the
+/// making of a copy of its own, where the cut is decided: [`hosted_with`]).
+/// Always false with the switch off.
+#[cfg(windows)]
+pub(crate) fn shares_copy(host: &HostTexture) -> bool {
+    is_castable(&host.texture)
+}
+
+/// For a shader view the title wrote without a description, of texture
+/// `this` whose host copy `texture` is another texture's castable one
+/// ([`alias_share`]): a view of all of it in this texture's format. `None`
+/// otherwise (the host copy's own format is the view's, as before).
+#[cfg(windows)]
+pub(crate) fn shared_whole_view(
+    this: This,
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    if !alias_share() || this.is_null() {
+        return None;
+    }
+    let format = pc_format(resource(this).desc.format);
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    if format == d.Format.0 as u32 || !castable_to(d.Format.0 as u32, format, false) || !is_castable(texture) {
+        return None;
+    }
+    let levels = u32::from(d.MipLevels);
+    let layers = u32::from(d.DepthOrArraySize);
+    let (dimension, view) = match d.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => (
+            D3D12_SRV_DIMENSION_TEXTURE3D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_SRV { MipLevels: levels, ..Default::default() } },
+        ),
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D if layers > 1 => (
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: levels, ArraySize: layers, ..Default::default() },
+            },
+        ),
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => (
+            D3D12_SRV_DIMENSION_TEXTURE2D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: levels, ..Default::default() } },
+        ),
+        _ => return None,
+    };
+    Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32),
+        ViewDimension: dimension,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: view,
+    })
+}
+
+/// Since the start ([`alias_share`]): host textures made castable; title
+/// textures given the host copy of the texture they lie over.
+#[cfg(windows)]
+pub(crate) static ALIAS_SHARE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// For title texture `this` (not written by shaders) placed over a texture
+/// shaders write: that texture's host copy, if [`may_share`] says the pair
+/// may share and the copy was made castable, whole (from level 0), and
+/// neither tiled nor aliased ([`alias_share`]). Never asked for a texture
+/// shaders write, so a source never looks for its views: the two locks of
+/// the host copies are only ever taken view first.
+#[cfg(windows)]
+fn shared_source(this: This) -> Option<Made> {
+    if !alias_share() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.flags & 4 != 0 || !CASTABLE_32.contains(&pc_format(r.desc.format)) {
+        return None;
+    }
+    let source = alias_of(this)?;
+    if !may_share(&r.desc, &resource(source.get()).desc) {
+        return None;
+    }
+    let made = hosted(source.get(), true)?;
+    (made.0.base == 0
+        && made.1.is_none()
+        && made.0.tiled.is_none()
+        && made.0.aliased_rt.is_none()
+        && is_castable(&made.0.texture))
+    .then_some(made)
+}
+
+/// Title texture `this`'s description, as text (logs).
+#[cfg(windows)]
+pub(crate) fn desc_text(this: This) -> String {
+    if this.is_null() {
+        return String::new();
+    }
+    format!("{:?}", resource(this).desc)
+}
+
 /// The format a view of a title texture must name when its host copy is
 /// typeless (see [`DEPTH_FORMATS`], [`SRGB`]): the title's own; `None` if
 /// the host copy is typed.
@@ -1993,7 +2326,10 @@ pub(crate) static PARK_ADMITS: [std::sync::atomic::AtomicU64; 2] = [const { std:
 #[cfg(windows)]
 pub(crate) fn park_admit(this: This) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    let ok = !this.is_null() && {
+    // (With `DARNER_ALIAS_SHARE=1` a texture placed over one shaders write
+    // takes that texture's host copy, which is never parked: nothing of its
+    // own to admit.)
+    let ok = !this.is_null() && !(alias_share() && is_aliased(this)) && {
         let r = resource(this);
         r.host.small.load(Relaxed) == 0 && parkable(&r.desc, r.host.clear.is_some(), crate::tiles::wanted())
     };
@@ -2639,6 +2975,32 @@ fn hosted_with(
         if state == CREATION_PRESSURED && crate::residency::upload_refused() {
             return Err(TextureDeferred);
         }
+        // A texture placed over a texture shaders write takes that texture's
+        // host copy ([`alias_share`]). Before everything below on purpose:
+        // the view never gets a copy of its own, so it is never made in the
+        // PC's memory (the park branch), never made level by level, and
+        // never cut for `DARNER_TEXTURE_QUALITY` (`quality::cut` is only
+        // asked further down).
+        if let Some(shared) = shared_source(this) {
+            let n = ALIAS_SHARE_COUNTS[1].fetch_add(1, Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::info!(
+                    times = n,
+                    view = ?this,
+                    format = pc_format(r.desc.format),
+                    width = r.desc.width,
+                    height = r.desc.height,
+                    levels = r.desc.mip_levels,
+                    layers = r.desc.depth_or_array_size,
+                    castable_made = ALIAS_SHARE_COUNTS[0].load(Relaxed),
+                    "a placed texture shares the host copy of the texture it lies over (DARNER_ALIAS_SHARE)"
+                );
+            }
+            *made = Some(shared);
+            crate::descriptor::texture_made(this as usize);
+            r.host.used.store(crate::host::moment(), Relaxed);
+            return Ok(made.clone());
+        }
         let clear = r
             .host
             .clear
@@ -2735,7 +3097,11 @@ fn hosted_with(
         };
         let (texture, aliased_rt) = match created {
             Ok(Some(texture)) => texture,
-            Err(error) if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
+            Err(TextureAllocError::ParkDeferred) => {
+                r.host.creation.store(CREATION_PRESSURED, Relaxed);
+                return Err(TextureDeferred);
+            }
+            Err(TextureAllocError::D3d(error)) if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
                 crate::residency::allocation_error(&error);
                 r.host.creation.store(CREATION_PRESSURED, Relaxed);
                 return Err(TextureDeferred);
@@ -2749,7 +3115,13 @@ fn hosted_with(
             r.host.creation.store(0, Relaxed);
         }
         r.host.twin_tried.store(false, Relaxed);
-        let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+        // A castable texture is made in the common layout, which with legacy
+        // barriers is the common state ([`committed_castable`]).
+        let state = if is_castable(&texture) {
+            0
+        } else {
+            crate::host::legal_state(&texture, crate::host::texture_state(r.host.state))
+        };
         let mut host = match (tiled, aliased_rt) {
             (Some(tiled), _) => HostTexture::new_tiled(texture, state, tiled),
             (None, Some((fp, overflow))) => HostTexture::new_aliased_rt(texture, state, fp, overflow),
@@ -4081,7 +4453,12 @@ pub(crate) fn let_go_idle() {
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
         let (gone, keep): (Vec<_>, Vec<_>) =
-            replaced.drain(..).partition(|(at, _)| crate::host::long_ago(*at, 1000, IDLE_FRAMES));
+            // Also held only here: a slot that still shows the copy keeps it (`HostHeap::kept`),
+            // and a copy with tiles of ours (levels on demand, aliased targets) gives them back
+            // when it is dropped, not at the texture's last release.
+            replaced.drain(..).partition(|(at, (host, _))| {
+                crate::host::long_ago(*at, 1000, IDLE_FRAMES) && crate::host::references(&host.texture) == 1
+            });
         *replaced = keep;
         drop(replaced);
         for (_, made) in gone {
@@ -4126,6 +4503,34 @@ pub(crate) fn let_go_idle() {
         }
         None => (idle_ms, most),
     };
+    // Phase 2: Event-driven, generation-based streaming retirement.
+    // Collect candidate placed textures from `PLACED_TEXTURES` BEFORE taking
+    // `TEXTURES` lock so lock ordering can never invert.
+    let stream_retire_candidates: Vec<(usize, u64, u64)> = if crate::stream_retire::enabled() {
+        let ranges = crate::stream_retire::drain_unmapped(256);
+        if ranges.is_empty() {
+            Vec::new()
+        } else {
+            let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::with_capacity(ranges.len().min(512));
+            for (from, to) in ranges {
+                for (&(addr, ref key), &at) in map.range((from, [0; 14])..(to, [0; 14])) {
+                    let span = placed_bytes(key).unwrap_or(crate::stream_retire::STREAM_PAGE as u64);
+                    out.push((at, addr, span));
+                    if out.len() >= 1024 {
+                        break;
+                    }
+                }
+                if out.len() >= 1024 {
+                    break;
+                }
+            }
+            out
+        }
+    } else {
+        Vec::new()
+    };
+
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -4134,14 +4539,89 @@ pub(crate) fn let_go_idle() {
     let all = textures();
     // (Measured on the sweep's thread, `crate::host::sweeper`.)
     let held = std::time::Instant::now();
+
+    if crate::stream_retire::enabled() {
+        let drain_start = std::time::Instant::now();
+        for (at, addr, span) in stream_retire_candidates {
+            if drain_start.elapsed().as_micros() >= 2000 {
+                crate::stream_retire::requeue_deferred(addr, span);
+                continue;
+            }
+            if !all.contains(&at) {
+                continue;
+            }
+            // SAFETY: `at` is live in `all` (`TEXTURES` lock is held).
+            let r = unsafe { &*(at as *const Resource) };
+            let used = r.host.used.load(Relaxed);
+            if !r.host.placed.load(Relaxed)
+                || !fills(&r.desc)
+                || crate::texture::host_wrote(at)
+            {
+                continue;
+            }
+            if !crate::stream_retire::is_wholly_unmapped(addr, span) {
+                crate::stream_retire::STATS[3].fetch_add(1, Relaxed);
+                continue;
+            }
+            // OS kernel double-check on the small set of unmapped candidates
+            // (~30-50/s vs 8,192/s previously) so any allocation outside the
+            // XMem ledger (e.g. Bink/VirtualAlloc) can never be falsely retired.
+            if crate::texture::committed(r.data().cast_const(), 1) {
+                continue;
+            }
+            // Enforce a 4-frame / 500 ms grace window so no mid-frame recording
+            // thread can race with retirement while still reclaiming quickly.
+            const STREAM_RETIRE_GRACE_MS: u64 = 500;
+            if used == 0 || !crate::host::long_ago(used, STREAM_RETIRE_GRACE_MS, IDLE_FRAMES) {
+                crate::stream_retire::STATS[2].fetch_add(1, Relaxed);
+                crate::stream_retire::requeue_deferred(addr, span);
+                continue;
+            }
+            let (gone, busy) = {
+                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                match made.as_ref() {
+                    Some((host, _))
+                        if crate::host::long_ago(r.host.used.load(Relaxed), STREAM_RETIRE_GRACE_MS, IDLE_FRAMES)
+                            && std::sync::Arc::strong_count(host) == 1
+                            && crate::host::references(&host.texture) == 1 =>
+                    {
+                        crate::texture::unstage(at as This);
+                        r.host.wanted.store(u32::MAX, Relaxed);
+                        (made.take(), false)
+                    }
+                    Some(_) => (None, true),
+                    None => (None, false),
+                }
+            };
+            if busy {
+                crate::stream_retire::STATS[2].fetch_add(1, Relaxed);
+                crate::stream_retire::requeue_deferred(addr, span);
+            } else if let Some((host, _)) = gone {
+                r.host.gone.store(true, Relaxed);
+                KINDS[2].fetch_add(1, Relaxed);
+                KINDS[3].fetch_add(host.bytes, Relaxed);
+                STREAMED_OUT[0].fetch_add(1, Relaxed);
+                STREAMED_OUT[1].fetch_add(host.bytes, Relaxed);
+                crate::stream_retire::STATS[0].fetch_add(1, Relaxed);
+                crate::stream_retire::STATS[1].fetch_add(host.bytes, Relaxed);
+                went += 1;
+                bytes += host.bytes;
+                if first.is_none() {
+                    first = Some(at);
+                }
+                crate::host::retire(host);
+            }
+        }
+        crate::stream_retire::STATS[4].fetch_add(drain_start.elapsed().as_micros() as u64, Relaxed);
+        crate::stream_retire::STATS[5].fetch_add(1, Relaxed);
+        crate::stream_retire::log_summary_if_due();
+    }
+
     // First, whatever the card's use: copies of placed textures the title
     // streamed out (their first page unmapped) that nothing holds and nothing
-    // asked for in `STREAMED_OUT_IDLE_MS`. The title cannot read them, and by
-    // age alone they stayed (census run f-h1: 2.0 GB of them on average,
-    // 4.4 GB at most, three quarters held by nothing and idle 30 s and more,
-    // while the sweep let go older copies still mapped and 9,224 of those were
-    // made and uploaded again). A part of the table at each look.
-    if sweep_unmapped_on() {
+    // asked for in `STREAMED_OUT_IDLE_MS`. When `DARNER_STREAM_RETIRE=1`,
+    // event-driven retirement above handles these without 8,192 VirtualQuery/s.
+    if !crate::stream_retire::enabled() && sweep_unmapped_on() {
         const PART: usize = 8192;
         static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let (mut looked, mut next) = (0, 0);
@@ -4754,14 +5234,27 @@ const COMPACT_EVERY_MS: u64 = 5000;
 #[cfg(windows)]
 fn compact_plan(memory: Option<[u64; 4]>) -> Option<std::collections::HashSet<(usize, usize)>> {
     use std::sync::atomic::Ordering::Relaxed;
-    if !compact_on() || !crate::pool::on() || crate::pool::texture_room() < COMPACT_HOLES {
+    if !compact_on() || !crate::pool::on() {
+        return None;
+    }
+    let card_holes = crate::pool::texture_room() >= COMPACT_HOLES;
+    let park_holes = crate::pool::park_on() && crate::pool::parked_room() >= COMPACT_HOLES;
+    if !card_holes && !park_holes {
         return None;
     }
     let floor = compact_commit_floor();
     let short_of_commit =
         floor != 0 && crate::residency::memory_status().is_some_and(|status| status.ullAvailPageFile < floor);
     let card_over = memory.is_some_and(|[budget, used, ..]| used > budget);
-    if !short_of_commit && !card_over {
+    let park_tight = crate::pool::park_on()
+        && (!crate::pool::park_shared_room() || crate::residency::pressured() || crate::residency::host_room_low());
+    let park_waste = park_holes && crate::switch::on("DARNER_PARK_COMPACT_WASTE") && {
+        let [blocks, free, ..] = crate::pool::park_blocks();
+        park_wasteful(blocks * crate::pool::PARK_BLOCK, free)
+    };
+    let do_card = card_holes && (short_of_commit || card_over);
+    let do_park = park_holes && (short_of_commit || park_tight || park_waste);
+    if !do_card && !do_park {
         return None;
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -4770,10 +5263,43 @@ fn compact_plan(memory: Option<[u64; 4]>) -> Option<std::collections::HashSet<(u
         return None;
     }
     LAST.store(now, Relaxed);
-    let per_mille = if card_over { COMPACT_SPARSE_PER_MILLE_CARD } else { COMPACT_SPARSE_PER_MILLE };
-    let sparse = crate::pool::sparse_texture_blocks(per_mille);
+    let mut sparse = std::collections::HashSet::new();
+    if do_card {
+        let per_mille = if card_over { COMPACT_SPARSE_PER_MILLE_CARD } else { COMPACT_SPARSE_PER_MILLE };
+        sparse.extend(crate::pool::sparse_texture_blocks(per_mille));
+    }
+    if do_park {
+        let per_mille = if !crate::pool::park_shared_room() {
+            COMPACT_SPARSE_PER_MILLE_CARD
+        } else {
+            COMPACT_SPARSE_PER_MILLE
+        };
+        sparse.extend(crate::pool::sparse_parked_blocks(per_mille));
+    }
     (!sparse.is_empty()).then_some(sparse)
 }
+
+/// Parked blocks of `held` bytes with `free` of them free hold more holes than
+/// is worth keeping: [`PARK_WASTE`] or more free, and at least a third of them free.
+///
+/// #201 (RTX 3090, 64 GB of RAM, 83 minutes on v2026.12.02.01): 137 parked blocks held 8,768 MB
+/// for 1.5 to 2.3 GB of textures, 99 of them under a quarter full; the PC's memory shared with
+/// the card grew from 3.1 to 15.8 GB. With 20 GB of RAM free and the shared memory under its
+/// line, neither the commit nor the park's room made compaction run, and a block with one
+/// texture left in it is never given back.
+///
+/// #297 (RTX 4070 SUPER 12 GB, 84 minutes on .02.02): the blocks grew to 3,776 MB and were
+/// never given back, with 1.1 to 1.9 GB of them free for the last half hour; the old line
+/// (2 GB free and more free than taken) never met it.
+#[cfg(windows)]
+fn park_wasteful(held: u64, free: u64) -> bool {
+    free >= PARK_WASTE && free.saturating_mul(3) >= held
+}
+
+/// Free bytes in parked blocks from which they are compacted whatever the PC's room
+/// (`DARNER_PARK_COMPACT_WASTE=1`, off by default until tested in long runs).
+#[cfg(windows)]
+const PARK_WASTE: u64 = 1 << 30;
 
 /// Lets the idle textures of `sparse` blocks go ([`compact_plan`]), as the
 /// sweep lets an idle texture go: held by its title texture alone, no list
@@ -4838,7 +5364,7 @@ fn compact_sparse(all: &std::collections::BTreeSet<usize>, sparse: &std::collect
     let looks = COMPACTED[0].fetch_add(1, Relaxed) + 1;
     COMPACTED[1].fetch_add(went, Relaxed);
     COMPACTED[2].fetch_add(bytes, Relaxed);
-    if looks.is_power_of_two() || looks % 30 == 0 {
+    if looks.is_power_of_two() || looks.is_multiple_of(30) {
         tracing::info!(
             "texture compaction (DARNER_COMPACT_SPARSE; the PC short of commit or the card over its budget): {went} idle \
              textures ({} MB) let go from {} sparse blocks; since the start {} looks, {} textures, {} MB",
@@ -5781,6 +6307,24 @@ fn tally_line(frame: u64, tallies: &[(&str, TargetTally)], placed_title: u64, pl
     vec![first, second]
 }
 
+#[cfg(all(test, windows))]
+mod park_waste_tests {
+    use super::park_wasteful;
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn parked_blocks_mostly_holes_are_compacted() {
+        // #201 at the end: 137 blocks, 8,768 MB, 6,672 MB free.
+        assert!(park_wasteful(8768 * MB, 6672 * MB));
+        // #297: 59 blocks, 3,776 MB, 1,327 MB free; 23 blocks, 1,472 MB, 1,086 MB free.
+        assert!(park_wasteful(3776 * MB, 1327 * MB));
+        assert!(park_wasteful(1472 * MB, 1086 * MB));
+        // Under 1 GB free, or under a third free: kept as before.
+        assert!(!park_wasteful(1472 * MB, 938 * MB));
+        assert!(!park_wasteful(9000 * MB, 2900 * MB));
+    }
+}
+
 #[cfg(test)]
 mod card_ledger_target_tests {
     use super::*;
@@ -6243,16 +6787,59 @@ fn host_texture_as(
     alias: Option<(usize, u64)>,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<(crate::alias_rt::AliasFootprint, crate::alias_rt::OverflowLease)>)> {
     try_host_texture(desc, state, clear, reserved, alias)
-        .inspect_err(crate::residency::allocation_error)
+        .inspect_err(|err| {
+            if let TextureAllocError::D3d(e) = err {
+                crate::residency::allocation_error(e);
+            }
+        })
         .ok()
         .flatten()
 }
 
 #[cfg(windows)]
-type TextureAllocation = windows::core::Result<Option<(
+thread_local! {
+    /// When set (inside a one-shot decoration bake such as `PS_BakeDecorations_*`),
+    /// `Pooled::Deferred` falls back to a committed host texture instead of
+    /// deferring and baking `neutral()` (white/gray skin) permanently onto a ped.
+    static BAKE_ALLOW_COMMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` allowing `Pooled::Deferred` to fall back to a committed host
+/// texture (unless commit headroom is critical) so one-shot decoration bakes
+/// never lose a skin/decal source texture.
+#[cfg(windows)]
+pub(crate) fn with_bake_fallback<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BAKE_ALLOW_COMMITTED.with(|flag| flag.set(self.0));
+        }
+    }
+    let prev = BAKE_ALLOW_COMMITTED.with(|flag| flag.replace(true));
+    let _guard = Restore(prev);
+    f()
+}
+
+#[cfg(windows)]
+fn bake_committed_fallback(critical_commit: bool) -> bool {
+    !critical_commit && BAKE_ALLOW_COMMITTED.with(std::cell::Cell::get)
+}
+
+#[cfg(windows)]
+enum TextureAllocError {
+    /// Intentional deferral by `DARNER_TEX_PARK` (shared GPU memory or host RAM
+    /// ceiling reached): defer this texture without triggering the global 500 ms
+    /// upload cooldown (`residency::allocation_error`).
+    ParkDeferred,
+    /// Actual D3D12 allocation or residency failure.
+    D3d(windows::core::Error),
+}
+
+#[cfg(windows)]
+type TextureAllocation = Result<Option<(
     windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     Option<(crate::alias_rt::AliasFootprint, crate::alias_rt::OverflowLease)>,
-)>>;
+)>, TextureAllocError>;
 
 #[cfg(windows)]
 fn try_host_texture(
@@ -6323,19 +6910,28 @@ fn try_host_texture(
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+    {
         // SAFETY: the description has the host layout, as below.
-        && let Some(t) = unsafe {
+        match unsafe {
             crate::pool::texture(
                 &host.device,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
             )
+        } {
+            crate::pool::Pooled::Made(t) => {
+                crate::host::name(&t, || {
+                    format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
+                });
+                return Ok(Some((t, None)));
+            }
+            crate::pool::Pooled::Deferred => {
+                if !bake_committed_fallback(crate::residency::critical_commit()) {
+                    return Err(TextureAllocError::ParkDeferred);
+                }
+            }
+            crate::pool::Pooled::Unpooled => {}
         }
-    {
-        crate::host::name(&t, || {
-            format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
-        });
-        return Ok(Some((t, None)));
     }
     // Physical-page transient RT/DS/UAV aliasing (`crate::alias_rt`): mirror
     // the title's XMemMapPhysicalPages aliasing onto shared Tier-2 heap tiles.
@@ -6396,32 +6992,60 @@ fn try_host_texture(
         } else {
             0
         };
-        // SAFETY: the description has the host layout (checked size, same
-        // fields); the out pointer is ours.
-        unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                crate::host::fresh(level),
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(
-                    crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
-                ),
-                // The same layout: format, then color or depth and stencil.
-                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                &mut texture,
-            )
+        // A texture shaders write that a placed texture in another format
+        // may share ([`alias_share`]). Refused for any reason but memory,
+        // it is made as before (the view is then copied into, as before).
+        let castable = castable_formats(&d).map(|castable| {
+            // SAFETY: as below; `clear_value` has the layout of
+            // `D3D12_CLEAR_VALUE`.
+            unsafe {
+                committed_castable(
+                    &host.device,
+                    &heap,
+                    crate::host::fresh(level),
+                    &d,
+                    clear_value.as_ref(),
+                    &castable,
+                    &mut texture,
+                )
+            }
+        });
+        match castable {
+            Some(Ok(())) => Ok(()),
+            Some(Err(e)) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY => Err(e),
+            refused => {
+                if let Some(Err(e)) = refused {
+                    tracing::warn!(error = %e, desc = ?d, "no castable host texture: made as before (DARNER_ALIAS_SHARE)");
+                    texture = None;
+                }
+                // SAFETY: the description has the host layout (checked size, same
+                // fields); the out pointer is ours.
+                unsafe {
+                    host.device.CreateCommittedResource(
+                        &heap,
+                        crate::host::fresh(level),
+                        (&raw const d).cast(),
+                        D3D12_RESOURCE_STATES(
+                            crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
+                        ),
+                        // The same layout: format, then color or depth and stencil.
+                        clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                        &mut texture,
+                    )
+                }
+            }
         }
     };
     if let Err(e) = made {
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
-        return Err(e);
+        return Err(TextureAllocError::D3d(e));
     }
     if !reserved
         && let Some(t) = &texture
         && let Err(e) = crate::host::resident_soon(&host.device, t, true)
     {
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
-        return Err(e);
+        return Err(TextureAllocError::D3d(e));
     }
     if let Some(t) = &texture {
         if !reserved && crate::cardledger::counting() {
@@ -6538,8 +7162,22 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
         return None;
     }
+    if !plausible_object(this as usize) {
+        // Codeberg #120: a copy named 0xc000000258a98ace (a tagged value,
+        // not an object), and reading it ended the process after 93 minutes.
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(resource = ?this, "copy names no resource; left out"));
+        return None;
+    }
     let r = resource(this);
     (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
+}
+
+/// Whether `at` can be a runtime object at all: a user-mode address
+/// (canonical, below the 47-bit line) on an 8-byte boundary. Free to check,
+/// unlike [`is_resource`], which reads the object.
+fn plausible_object(at: usize) -> bool {
+    at >> 47 == 0 && at.is_multiple_of(align_of::<usize>())
 }
 
 // Keep the nonblocking remap guard through detachment, but not through staging cleanup.
@@ -8548,9 +9186,22 @@ mod tests {
             );
             Held(image)
         };
+        let park_deferred = new_image();
+        let deferred = hosted_with(park_deferred.get(), true, |_, _, _, _, _| {
+            Err(TextureAllocError::ParkDeferred)
+        });
+        assert!(deferred.is_err());
+        assert!(
+            host_waits(park_deferred.get()),
+            "a park-deferred texture must stay retryable"
+        );
+        assert!(
+            !crate::residency::upload_refused(),
+            "park deferral must not trigger the global OOM upload cooldown"
+        );
         let image = new_image();
         let first = hosted_with(image.get(), true, |_, _, _, _, _| {
-            Err(Error::from_hresult(E_OUTOFMEMORY))
+            Err(TextureAllocError::D3d(Error::from_hresult(E_OUTOFMEMORY)))
         });
         assert!(
             host_waits(image.get()),
@@ -8578,7 +9229,7 @@ mod tests {
         }
         let invalid = new_image();
         let rejected = hosted_with(invalid.get(), true, |_, _, _, _, _| {
-            Err(Error::from_hresult(E_INVALIDARG))
+            Err(TextureAllocError::D3d(Error::from_hresult(E_INVALIDARG)))
         });
         assert!(matches!(rejected, Ok(None)));
         assert!(!host_waits(invalid.get()));
@@ -10777,5 +11428,119 @@ float4 lit() : SV_Target { return 1.0; }
             assert_eq!((footprint.Footprint.Width, footprint.Footprint.Height), (16, 16));
         }
         assert!(host_target(texture.0, 4).is_none(), "beyond both planes");
+    }
+    #[cfg(windows)]
+    #[test]
+    fn bake_fallback_allows_committed_only_inside_scope_and_not_when_critical() {
+        assert!(!super::bake_committed_fallback(false));
+        assert!(!super::bake_committed_fallback(true));
+        super::with_bake_fallback(|| {
+            assert!(super::bake_committed_fallback(false));
+            assert!(!super::bake_committed_fallback(true));
+            super::with_bake_fallback(|| {
+                assert!(super::bake_committed_fallback(false));
+            });
+            assert!(super::bake_committed_fallback(false));
+        });
+        assert!(!super::bake_committed_fallback(false));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod alias_share_tests {
+    use super::*;
+
+    /// A 2D texture of `format`, 64x64, four levels, with resource flags `flags`.
+    fn desc(format: u32, flags: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 4,
+            format,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags,
+        }
+    }
+
+    const UNORDERED: u32 = 4;
+    const TARGET: u32 = 1;
+
+    #[test]
+    fn only_32_bit_textures_shaders_write_are_made_castable() {
+        for format in [42, 43, 41, R32_TYPELESS] {
+            assert!(castable_kind(format, UNORDERED, 1), "format {format}");
+            assert!(castable_kind(format, UNORDERED | TARGET, 1), "format {format} as a target too");
+        }
+        assert!(!castable_kind(42, 0, 1), "not written by shaders");
+        assert!(!castable_kind(42, TARGET, 1), "a target alone");
+        assert!(!castable_kind(42, UNORDERED, 4), "multisampled");
+        assert!(!castable_kind(10, UNORDERED, 1), "16-bit float RGBA");
+        assert!(!castable_kind(28, UNORDERED, 1), "8-bit RGBA");
+    }
+
+    #[test]
+    fn castable_formats_are_the_other_32_bit_ones() {
+        assert_eq!(castable_others(42), vec![43, 41, 67]);
+        assert_eq!(castable_others(41), vec![42, 43, 67]);
+        assert_eq!(castable_others(R32_TYPELESS), CASTABLE_32.to_vec());
+        assert!(!castable_others(42).contains(&42));
+    }
+
+    #[test]
+    fn views_of_a_castable_texture() {
+        assert!(castable_to(42, R9G9B9E5, false), "R9G9B9E5 read from R32_UINT");
+        assert!(castable_to(R32_TYPELESS, R9G9B9E5, false));
+        assert!(castable_to(42, 43, true), "R32_SINT written through R32_UINT's memory");
+        assert!(!castable_to(42, R9G9B9E5, true), "no card writes R9G9B9E5");
+        assert!(!castable_to(42, 28, false), "8-bit RGBA is not castable");
+        assert!(!castable_to(10, R9G9B9E5, false), "16-bit float RGBA is never made castable");
+    }
+
+    #[test]
+    fn a_read_view_over_a_written_texture_of_its_shape_may_share() {
+        let source = desc(42, UNORDERED);
+        assert!(may_share(&desc(R9G9B9E5, 0), &source));
+        assert!(may_share(&desc(41, 0), &source));
+    }
+
+    #[test]
+    fn pairs_that_may_not_share() {
+        let source = desc(42, UNORDERED);
+        assert!(!may_share(&desc(R9G9B9E5, UNORDERED), &source), "the view is written by shaders too");
+        assert!(!may_share(&desc(R9G9B9E5, 0), &desc(42, 0)), "the source is not written by shaders");
+        assert!(!may_share(&desc(28, 0), &source), "a view not of 32 bits a texel");
+        assert!(!may_share(&ResourceDesc { width: 32, ..desc(R9G9B9E5, 0) }, &source), "another width");
+        assert!(!may_share(&ResourceDesc { height: 32, ..desc(R9G9B9E5, 0) }, &source), "another height");
+        assert!(!may_share(&ResourceDesc { mip_levels: 1, ..desc(R9G9B9E5, 0) }, &source), "other levels");
+        assert!(
+            !may_share(&ResourceDesc { depth_or_array_size: 6, ..desc(R9G9B9E5, 0) }, &source),
+            "other layers"
+        );
+        assert!(!may_share(&ResourceDesc { dimension: TEXTURE_3D, ..desc(R9G9B9E5, 0) }, &source), "3D over 2D");
+        assert!(
+            !may_share(&desc(R9G9B9E5, 0), &ResourceDesc { sample_count: 4, ..source }),
+            "a multisampled source"
+        );
+        assert!(!may_share(&ResourceDesc { dimension: BUFFER, ..desc(R9G9B9E5, 0) }, &source), "a buffer");
+    }
+
+    #[test]
+    fn the_switch_is_off_unless_set_to_one() {
+        // (Read once for the process: only the default can be checked here.)
+        if std::env::var_os("DARNER_ALIAS_SHARE").is_none() {
+            assert!(!alias_share());
+        }
+    }
+
+    #[test]
+    fn tagged_values_are_no_objects() {
+        assert!(!super::plausible_object(0xc000_0002_58a9_8ace));
+        assert!(!super::plausible_object(0x0000_0258_aae7_2b04));
+        assert!(super::plausible_object(0x0000_0258_aae7_2b00));
     }
 }

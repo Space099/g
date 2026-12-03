@@ -359,7 +359,10 @@ pub fn run(
     if std::env::var("DARNER_CARD_CPU_FILE").as_deref() == Ok("1") {
         // cache_subdir enforces the asset policy; the absolute path survives
         // a title changing its process working directory after startup.
-        let folder = cfg.cache_subdir("cpu-mirrors")?.canonicalize()?;
+        let folder = match crate::play::linux_tmpfs_mirrors() {
+            Some(folder) => folder,
+            None => cfg.cache_subdir("cpu-mirrors")?.canonicalize()?,
+        };
         darner_hle::cpu_mirror_files(folder)?;
     }
     // DLSS and frame generation (`DARNER_DLSS`, `DARNER_FRAMEGEN`): Streamline
@@ -386,7 +389,39 @@ pub fn run(
         );
         asked.mode = mode;
     }
+    // Series S with the larger output (`DARNER_NATIVE_1440P`, and `DARNER_NATIVE_SIZE=3840x2160`)
+    // and DLSS: a scene no larger than the 1280x720 the title has room for.
+    let s_output = [native_1440p::width(), native_1440p::height()];
+    let s_larger = asked.series_s && asked.dlss && output_1440p;
+    let mode = if s_larger { asked.mode.for_series_s_output(s_output) } else { asked.mode };
+    if mode != asked.mode {
+        println!(
+            "upscaling      Series S at a {}x{} output: {} instead of {} (a scene of 1280x720 at most)",
+            s_output[0],
+            s_output[1],
+            mode.name(),
+            asked.mode.name()
+        );
+    }
+    let mode_asked = std::mem::replace(&mut asked.mode, mode);
     let available = darner_hle::streamline::init(&asked);
+    if s_larger && !available.dlss {
+        // Without DLSS the title's own FidelityFX sizes the scene (`upscaler_mode`).
+        asked.mode = mode_asked;
+    }
+    // Series S with a larger output but no DLSS (not asked, off, or not available): the scene
+    // would be 2560x1440 and the title stops at boot with a scene of 1080 lines or more (cafe,
+    // #313). Keep the game's 1920x1080: the output patch is not written. Known here, before
+    // any patch: `available.dlss` is what `streamline::init` made of the files and the request.
+    if series_s_larger_output_left_out(asked.series_s, output_1440p, available.dlss) {
+        println!("display        Series S: DARNER_NATIVE_1440P left out: a larger output needs DLSS (without it the scene would be 2560x1440 and the title stops at boot); the game's 1920x1080 stays");
+        // SAFETY: nothing else runs yet; the later readers (the patch below, the draw path) see it unset.
+        unsafe {
+            for v in ["DARNER_NATIVE_1440P", "DARNER_RENDER_1080P", "DARNER_NATIVE_SIZE"] {
+                std::env::remove_var(v);
+            }
+        }
+    }
     let pc_fsr = execute
         && !available.dlss
         && std::env::var("DARNER_PC_FSR").as_deref() == Ok("1")
@@ -480,11 +515,12 @@ pub fn run(
     let render_1080p = std::env::var("DARNER_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("DARNER_NATIVE_1440P").as_deref() == Ok("1");
     let images = if native_1440p {
-        anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
+        // Series S: its UI pool grown as well (`native_1440p::prepare`).
+        let series_s = matches!(console, Console::SeriesS);
         if upscaler.is_some() && render_1080p {
             println!("display        DARNER_RENDER_1080P is left out: DARNER_DLSS_MODE sets the scene's size");
         }
-        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
+        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none(), series_s)
             .map_err(|e| if build.is_some() { e } else { e.context(changed_copy(exe)) })?;
         // The display mode reported to the title stays the 3840x2160 default
         // (`dxgi::display_size`), as on Series S: the output is 1440p from the
@@ -502,14 +538,14 @@ pub fn run(
                     native_1440p::height(),
                     mode.name()
                 );
-                cfg.cache_subdir(&format!("images/native-{}x{}-upscaler-{}-sdr", native_1440p::width(), native_1440p::height(), mode.name()))?
+                cfg.cache_subdir(&format!("images/native-{}x{}-upscaler-{}-sdr{}", native_1440p::width(), native_1440p::height(), mode.name(), if series_s { "-s" } else { "" }))?
             }
             other => {
                 if let Some((_, Err(e))) = other {
                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 }
                 println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::width(), native_1440p::height());
-                cfg.cache_subdir(&format!("images/{}-{}x{}-sdr", if render_1080p { "1080p-to" } else { "native" }, native_1440p::width(), native_1440p::height()))?
+                cfg.cache_subdir(&format!("images/{}-{}x{}-sdr{}", if render_1080p { "1080p-to" } else { "native" }, native_1440p::width(), native_1440p::height(), if series_s { "-s" } else { "" }))?
             }
         }
     } else if let Some(mode) = upscaler {
@@ -551,18 +587,38 @@ pub fn run(
     } else {
         cfg.cache_subdir("images")?
     };
-    // Room for a full-size scene on Series X (`heap_budget`): the title's
-    // render-target heap and its scene pool made bigger, each in a folder of
-    // its own beside the others.
+    // Room for a full-size scene on Series X, or for a larger output on
+    // Series S (`heap_budget`): the title's render-target heap (both) and its
+    // scene pool (both) made bigger, each in a folder of its own beside
+    // the others.
     let series_x = matches!(console, Console::SeriesX);
-    let images = match heap_budget::rt_heap_asked().filter(|_| series_x) {
-        Some(bytes) => match heap_budget::prepare_rt_heap(&mut prepared, bytes) {
+    let rt_heap = if series_x { &heap_budget::SERIES_X } else { &heap_budget::SERIES_S };
+    // Series S at 3840x2160 with DLSS: the Series X's sizes unless others are asked for.
+    let s_4k = !series_x && s_larger && available.dlss && s_output == [3840, 2160];
+    if s_4k {
+        println!("display        3840x2160 on Series S is experimental: on a card under 10 GB it may run out of video memory, stutter or crash (one test peaked at 5.6 GB)");
+    }
+    let images = match heap_budget::rt_heap_asked(rt_heap).or(s_4k.then_some(heap_budget::S_4K_RT_HEAP)) {
+        Some(bytes) => match heap_budget::prepare_rt_heap(&mut prepared, rt_heap, bytes) {
             Ok(()) => {
-                println!("memory         render-target heap {} MB (stock 2199 MB)", bytes >> 20);
+                println!("memory         render-target heap {} MB (stock {} MB)", bytes >> 20, rt_heap.stock_heap >> 20);
                 image_folder_with(&images, &format!("rtheap{}", bytes >> 20))?
             }
             Err(e) => {
                 println!("memory         the render-target heap was not made bigger: {e:#}");
+                images
+            }
+        },
+        None => images,
+    };
+    let images = match heap_budget::scene_pool_s_asked().or(s_4k.then_some(heap_budget::S_4K_SCENE_POOL)).filter(|_| !series_x) {
+        Some(units) => match heap_budget::prepare_scene_pool_s(&mut prepared, units) {
+            Ok(()) => {
+                println!("memory         scene pool {} MB (stock 297 MB)", units / 16);
+                image_folder_with(&images, &format!("scenepool{}", units / 16))?
+            }
+            Err(e) => {
+                println!("memory         the scene pool was not made bigger: {e:#}");
                 images
             }
         },
@@ -699,19 +755,62 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = darner_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
-    // Prompts follow the settings only, nothing is detected: keyboard keys
-    // when CONTROLS is KEYBOARD or MOUSE AND KEYBOARD is on, the title's own
-    // Xbox pictures otherwise. (Keys used to be drawn unless
-    // DARNER_PROMPTS said otherwise, so players on a pad saw keys.)
+    // Prompts follow the settings: keyboard keys when CONTROLS is KEYBOARD or
+    // MOUSE AND KEYBOARD is on, PlayStation buttons when CONTROLS is DUALSENSE
+    // or DARNER_PROMPTS is playstation (or auto with a PlayStation pad
+    // connected at the start), the title's own Xbox pictures otherwise. (Keys
+    // used to be drawn unless DARNER_PROMPTS said otherwise, so players on a
+    // pad saw keys.)
     if execute && keyboard_selected() {
-        show_keys_in_prompts(&image, build);
+        redraw_prompts(&image, build, darner_game::prompts::Style::KeyCaps);
+    } else if execute && playstation_selected() {
+        redraw_prompts(&image, build, darner_game::prompts::Style::PlayStation);
     } else if execute {
-        println!("prompts        gamepad pictures: CONTROLS is not KEYBOARD and MOUSE AND KEYBOARD is off");
+        println!(
+            "prompts        gamepad pictures: CONTROLS is not KEYBOARD or DUALSENSE, MOUSE AND KEYBOARD is off and DARNER_PROMPTS is not playstation (or auto with a PlayStation pad connected)"
+        );
+    }
+    // The known build's graphics heap, for `DARNER_HEAP_TWIN=1` (experimental,
+    // off by default): with the switch off, or for another build, nothing
+    // changes (`darner-gpu`'s `heap_twin`).
+    #[cfg(windows)]
+    if execute && let Some(heap) = build.and_then(|b| b.graphics_heap) {
+        darner_hle::heap_twin_layout(heap.total, heap.prefix, heap.kind);
+    }
+    // `DARNER_CBV_ALIGN=1|2` with `DARNER_HEAP_TWIN=1` (experimental, off by
+    // default): the known build's constant buffers placed at 256 bytes
+    // (`darner_loader::cbv_align`), each place checked first.
+    #[cfg(windows)]
+    if execute
+        && let Some(cbv) = build.and_then(|b| b.cbv_align)
+        && darner_hle::cbv_align_level() > 0
+    {
+        use darner_loader::cbv_align::{Detour, Plan, Swap, install};
+        let swap = |p: &darner_game::CodePatch| Swap { name: p.name, rva: p.rva as usize, expect: p.expect, write: p.write };
+        let plan = Plan {
+            pool: cbv.pool.iter().map(swap).collect(),
+            view_block: Some(swap(&cbv.view_block)),
+            heap_shifts: cbv.heap_shifts.iter().map(swap).collect(),
+            heap_rounds: cbv.heap_rounds.iter().map(|d| Detour { name: d.name, rva: d.rva as usize, expect: d.expect, body: d.body }).collect(),
+        };
+        let level = darner_hle::cbv_align_level();
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the original executable's hash matched this build; the
+        // image stays mapped and nothing of it has run yet.
+        let done = unsafe { install(image.base(), size, level, &plan) };
+        println!(
+            "constants      at 256 bytes (DARNER_CBV_ALIGN={level}): {} of {} pool places{}",
+            done.pool,
+            plan.pool.len(),
+            if level >= 2 { format!(", per-view block {}, material heap {}", if done.view_block { "changed" } else { "left" }, if done.heap { "changed" } else { "left" }) } else { String::new() }
+        );
     }
     if execute {
         let size = image.info().size_of_image as usize;
+        // (`auto`: the known build's places, from `darner-game`.)
+        let known = build.map_or(&[][..], |b| b.write_sites);
         // SAFETY: the image stays mapped, and nothing of it has run yet.
-        unsafe { darner_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        unsafe { darner_loader::write_sites::apply_asked(&image_name, image.base(), size, known) };
     }
     // Descriptor heap hooks (DARNER_HEAP_HOOKS=1): every store of the title's
     // into its view heap goes through our view of its pages and notes its
@@ -852,9 +951,33 @@ fn keyboard_selected_by(controls: Option<&str>, mnk: Option<&str>) -> bool {
     controls.is_some_and(|c| c.eq_ignore_ascii_case("keyboard")) || mnk == Some("1")
 }
 
+/// Whether the settings ask for PlayStation prompts, when they do not ask
+/// for keyboard ones: CONTROLS is DUALSENSE (`DARNER_CONTROLS=dualsense`),
+/// or `DARNER_PROMPTS=playstation` (a PlayStation pad through a remapper,
+/// say), or `DARNER_PROMPTS=auto` with a PlayStation pad connected at the
+/// start (the title reads its icon movie once, so a pad connected later
+/// changes nothing until the next start).
+fn playstation_selected() -> bool {
+    let prompts = std::env::var("DARNER_PROMPTS").ok();
+    playstation_selected_by(std::env::var("DARNER_CONTROLS").ok().as_deref(), prompts.as_deref())
+        || prompts.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("auto")) && {
+            let found = darner_hle::modules::gameinput::playstation_pad_present();
+            println!(
+                "prompts        DARNER_PROMPTS=auto: {}",
+                if found { "a PlayStation pad is connected" } else { "no PlayStation pad connected" }
+            );
+            found
+        }
+}
+
+fn playstation_selected_by(controls: Option<&str>, prompts: Option<&str>) -> bool {
+    controls.is_some_and(|c| c.eq_ignore_ascii_case("dualsense"))
+        || prompts.is_some_and(|p| p.eq_ignore_ascii_case("playstation"))
+}
+
 #[cfg(test)]
 mod prompt_choice_tests {
-    use super::keyboard_selected_by;
+    use super::{keyboard_selected_by, playstation_selected_by};
 
     /// Keys only when keyboard is selected; a pad setting or nothing set gives the Xbox pictures.
     #[test]
@@ -866,25 +989,56 @@ mod prompt_choice_tests {
         assert!(!keyboard_selected_by(Some("gamepad"), None));
         assert!(!keyboard_selected_by(Some("dualsense"), Some("0")));
     }
+
+    /// PlayStation buttons with CONTROLS DUALSENSE or DARNER_PROMPTS=playstation; the
+    /// keyboard modes are asked first, so they still give keys.
+    #[test]
+    fn playstation_buttons_with_dualsense_or_when_asked() {
+        assert!(playstation_selected_by(Some("dualsense"), None));
+        assert!(playstation_selected_by(None, Some("playstation")));
+        assert!(playstation_selected_by(Some("gamepad"), Some("PlayStation")));
+        assert!(!playstation_selected_by(None, None));
+        assert!(!playstation_selected_by(Some("gamepad"), None));
+        assert!(!playstation_selected_by(None, Some("gamepad")));
+        assert!(!playstation_selected_by(Some("keyboard"), Some("keys")));
+    }
 }
 
+/// Places the hook that redraws the title's Xbox button pictures in `style`:
+/// key caps or a PlayStation pad's buttons.
 #[cfg(windows)]
-fn show_keys_in_prompts(
+fn redraw_prompts(
     image: &darner_loader::LoadedImage,
     build: Option<&darner_game::KnownBuild>,
+    style: darner_game::prompts::Style,
 ) {
+    use darner_game::prompts::Style;
+    let what = match style {
+        Style::KeyCaps => "keyboard keys",
+        Style::PlayStation => "PlayStation symbols",
+    };
     let Some(build) = build else {
-        println!("prompts        gamepad pictures: keyboard prompts require a known build");
+        println!("prompts        gamepad pictures: {what} require a known build");
         return;
     };
-    if !darner_hle::modules::gameinput::uses_stock_key_prompts() {
-        println!("prompts        gamepad pictures: controller mode or legacy keyboard profile");
-        return;
+    if style == Style::KeyCaps {
+        if !darner_hle::modules::gameinput::uses_stock_key_prompts() {
+            println!("prompts        gamepad pictures: controller mode or legacy keyboard profile");
+            return;
+        }
+        // The keys `bindings.ini` binds, where it is in use: the prompts drew the stand-in
+        // pad's own keys whatever was bound (codeberg #76). Read once, here: a key bound
+        // while playing shows after the next start.
+        if let Some(keys) = darner_hle::modules::gameinput::prompt_keys() {
+            darner_game::prompts::use_bound_keys(keys);
+        }
+        // Letters as the player's keyboard prints them (Z for forward on AZERTY).
+        darner_game::prompts::use_printed_letters(darner_hle::modules::gameinput::printed_letters());
     }
     // SAFETY: the original executable's hash matched this build. The mapped
     // image is bound and no title thread is running yet.
-    match unsafe { darner_game::prompts::hook::install(image, build.key_prompts) } {
-        Ok(()) => println!("prompts        keyboard keys: hook placed"),
+    match unsafe { darner_game::prompts::hook::install(image, build.key_prompts, style) } {
+        Ok(()) => println!("prompts        {what}: hook placed"),
         Err(refused) => println!("prompts        gamepad pictures: {refused}"),
     }
 }
@@ -1335,6 +1489,26 @@ mod absent_tests {
         let wanted = |dll: &str| dll.starts_with("Title");
         assert!(absent_title_dlls(&["Title.dll", "Host.dll"], &["TITLE.DLL"], &wanted).is_empty());
         assert!(absent_title_dlls(&[], &[], &wanted).is_empty());
+    }
+}
+
+/// Whether Series S's larger output (`DARNER_NATIVE_1440P`, `DARNER_RENDER_1080P`) is left out:
+/// it needs DLSS (without it the scene is the output's size, and the title stops at boot with
+/// a scene of 1080 lines or more). Series X is not affected.
+fn series_s_larger_output_left_out(series_s: bool, output_1440p: bool, dlss_available: bool) -> bool {
+    series_s && output_1440p && !dlss_available
+}
+
+#[cfg(test)]
+mod larger_output_tests {
+    use super::series_s_larger_output_left_out as left_out;
+
+    #[test]
+    fn series_s_larger_output_needs_dlss() {
+        assert!(left_out(true, true, false), "Series S, 1440p, no DLSS: left out");
+        assert!(!left_out(true, true, true), "Series S, 1440p, DLSS: applied");
+        assert!(!left_out(false, true, false), "Series X, no DLSS: unchanged");
+        assert!(!left_out(true, false, false), "Series S, no larger output asked: nothing to leave out");
     }
 }
 

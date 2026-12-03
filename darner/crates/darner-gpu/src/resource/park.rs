@@ -170,7 +170,10 @@ fn tick() {
     st.next_ms = now_ms + EVERY_MS;
     let Some([_, used, ..]) = host.video_memory() else { return };
     let pending = st.pending.iter().map(|&(_, b)| b).sum();
-    let (park_need, promote_room) = plan(used, crate::pool::park_card_target(), pending);
+    let (mut park_need, promote_room) = plan(used, crate::pool::park_card_target(), pending);
+    if !crate::pool::park_shared_room() {
+        park_need = 0;
+    }
     if park_need == 0 && promote_room == 0 {
         return;
     }
@@ -277,6 +280,14 @@ fn may_move(at: usize, r: &Resource, targets: &HashSet<u64>) -> Option<(usize, u
     let made = r.host.made.try_lock().ok()?;
     let (host, _) = made.as_ref()?;
     if std::sync::Arc::strong_count(host) != 1 || host.tiled.is_some() || host.aliased_rt.is_some() || host.bytes < LEAST {
+        return None;
+    }
+    // A copy two title textures share (`DARNER_ALIAS_SHARE`) never moves:
+    // made again from title memory it would lose what shaders wrote, and
+    // the other texture would keep the old copy. (It is not one the title
+    // fills and is held twice, so the tests above refuse it already; this
+    // one says why whatever they become.)
+    if super::shares_copy(host) {
         return None;
     }
     let parked = crate::pool::is_parked(&host.texture)?;

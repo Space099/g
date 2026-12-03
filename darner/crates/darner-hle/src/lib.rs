@@ -63,6 +63,13 @@ pub use darner_gpu::save_share;
 pub use darner_gpu::start_notice;
 #[cfg(windows)]
 pub use darner_gpu::reserve_upload_space;
+/// The build's graphics heap for `DARNER_HEAP_TWIN` (experimental, off by
+/// default; `xmem` and `darner-gpu`'s `heap_twin`).
+#[cfg(windows)]
+pub use darner_gpu::heap_twin_layout;
+/// `DARNER_CBV_ALIGN`'s level (0 without `DARNER_HEAP_TWIN=1`).
+#[cfg(windows)]
+pub use darner_gpu::cbv_align_level;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use darner_gpu::replay;
 

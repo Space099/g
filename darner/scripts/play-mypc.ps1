@@ -16,6 +16,9 @@
 # folders). Everything darner.exe writes (settings, logs, caches, saves) goes under DataDir via
 # DARNER_HOME, so nothing lands on the system drive.
 #
+# It also turns off darner.exe's start-up update check (DARNER_UPDATE_CHECK=0: one request to codefloe.com with curl.exe
+# at every start, on by default in recent sources). Set DARNER_UPDATE_CHECK=1 in Windows to keep it.
+#
 # Every DARNER_* switch it sets is documented in README.md and docs/rig-launcher.md of this folder.
 param(
     [switch]$Check,
@@ -132,6 +135,7 @@ if ($LowRam) {
     if (-not $sets.Contains('DARNER_PIPELINE_WORKERS')) { $sets['DARNER_PIPELINE_WORKERS'] = 4 }
     Say 'Low-RAM mode: freed memory is given back after seconds, not minutes; 4 shader builders. Compare the F3 panel with and without.' 'Yellow'
 }
+if (-not $env:DARNER_UPDATE_CHECK) { $sets['DARNER_UPDATE_CHECK'] = 0 }   # no network request at start
 if (-not $env:DARNER_SHADER_CACHE_DAYS) { $sets['DARNER_SHADER_CACHE_DAYS'] = 14 }   # drops shaders unused for 14 days
 
 # --- Profile ---------------------------------------------------------------------------------------------

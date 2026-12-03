@@ -513,6 +513,11 @@ enum Command {
     #[cfg(windows)]
     #[command(hide = true)]
     ShaderModel,
+    /// Print play mode's default switches, `NAME=VALUE` a line: what `scripts\play-nvidia.ps1`
+    /// starts the game with before its options, the F1 menu's choices and `-More` (#205).
+    #[cfg(windows)]
+    #[command(hide = true)]
+    PlayDefaults,
     /// Print whether the card the game runs on runs DXR 1.1, as hardware ray tracing needs
     /// (`play` asks it in a process of its own, as for the shader model).
     #[cfg(windows)]
@@ -598,9 +603,47 @@ enum Console {
     SeriesS,
 }
 
+/// The arguments with `play` put first where none or only options follow the
+/// program's name (not for a look at the help or the version), on Windows.
+fn with_play(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let first = args.get(1).map(|a| a.to_string_lossy().into_owned());
+    let to_play = match first.as_deref() {
+        None => true,
+        Some("-h" | "--help" | "-V" | "--version") => false,
+        Some(a) => a.starts_with('-'),
+    };
+    if to_play && cfg!(windows) {
+        args.insert(1.min(args.len()), "play".into());
+    }
+    args
+}
+
 fn main() -> Result<()> {
     // Settings, saves and caches kept under the project's earlier name are found under this one.
-    darner_core::renamed::carry_over();
+    // Not for a look at the help or the version (codeberg #171): those moved the old folder.
+    let only_looking = std::env::args().skip(1).any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version" | "help"));
+    darner_core::renamed::carry_over_with(!only_looking);
+    // The folders picked in F1 (TOOLS), and the first start after a pick moves the old ones' files.
+    if !only_looking {
+        // SAFETY: no other thread is started yet.
+        for line in unsafe { darner_core::folders::apply() } {
+            println!("{line}");
+        }
+    }
+    // (After the carry-over, which wants the new folder absent, and after the F1 picks,
+    // which win.)
+    // %LOCALAPPDATA%\darner refused (os error 5): the settings, logs and caches go where this
+    // process can write instead.
+    #[cfg(windows)]
+    if !only_looking
+        // SAFETY: no other thread is started yet.
+        && let Some(low) = unsafe { darner_core::config::home_fallback() }
+    {
+        println!(
+            r"Darner: %LOCALAPPDATA%\darner cannot be written by this program (access denied), so its settings, logs and caches are kept in {} instead. Set DARNER_HOME to choose another folder.",
+            low.display()
+        );
+    }
     #[cfg(windows)]
     match_d3d12_core();
     #[cfg(windows)]
@@ -618,9 +661,23 @@ fn main() -> Result<()> {
             return Ok(());
         }
     }
-    // Started with nothing after its name (a double click): play.
+    // Started with nothing after its name (a double click): play. Started with
+    // options and no command (`darner.exe --set X=1` in a shortcut, #324):
+    // play's options. An error in what was given stays on screen in a console
+    // of its own (a shortcut's), which otherwise closed before it could be read.
     let bare = std::env::args_os().len() == 1;
-    let cli = if bare && cfg!(windows) { Cli::parse_from(["darner", "play"]) } else { Cli::parse() };
+    let cli = match Cli::try_parse_from(with_play(std::env::args_os().collect())) {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            #[cfg(windows)]
+            if e.use_stderr() && play::console_is_ours() {
+                println!("Press Enter to close.");
+                let _ = std::io::stdin().read_line(&mut String::new());
+            }
+            std::process::exit(e.exit_code());
+        }
+    };
     // Play puts its settings into the environment and names its log file
     // before anything else is set up.
     #[cfg(windows)]
@@ -628,8 +685,12 @@ fn main() -> Result<()> {
         // (Read before `prepare` clears the `DARNER_...` variables: the menu's restart sets it.)
         let preload = options.preload || std::env::var_os("DARNER_PRELOAD").is_some_and(|v| v == "1");
         let clear = std::env::var_os("DARNER_CLEAR_SHADERS").is_some_and(|v| v == "1");
-        let named_cache = std::env::var_os("DARNER_CACHE_DIR").is_some();
-        let done = play::prepare(options).and_then(|ready| {
+        let named_cache = darner_core::folders::cache_named();
+        let own_console = play::console_is_ours();
+        let done = play::one_at_a_time()
+            .and_then(|()| play::prepare(options))
+            .inspect_err(play::record_startup_error)
+            .and_then(|ready| {
             // Shaders of an earlier translator are never read again: deleted (and the preload makes them).
             play::clear_stale_shaders(named_cache);
             // Not clearing is said and the start goes on: the game makes what it finds missing.
@@ -648,12 +709,15 @@ fn main() -> Result<()> {
             // Other mods, each in its own place: after MFG's slot, before the title runs.
             play::load_mods();
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
+            // Every question is asked and answered: the console goes out of the way.
+            play::minimise_console(own_console);
             run::run(&ready.exe, Unimplemented::Trap, false, true, console)
         });
         if let Err(e) = &done
             && bare
         {
             eprintln!("Error: {e:#}");
+            play::restore_console();
             play::hold_window();
         }
         return done;
@@ -663,7 +727,7 @@ fn main() -> Result<()> {
     // stamp `translator.txt` so the next `darner play` keeps what they built.
     #[cfg(windows)]
     if matches!(cli.command, Command::Shaders { .. } | Command::Warm { .. } | Command::Preload { .. }) {
-        let named_cache = std::env::var_os("DARNER_CACHE_DIR").is_some();
+        let named_cache = darner_core::folders::cache_named();
         play::apply_defaults();
         if !matches!(cli.command, Command::Warm { these: Some(_), .. }) {
             play::clear_stale_shaders(named_cache);
@@ -756,6 +820,11 @@ fn main() -> Result<()> {
         Command::Pads { seconds } => {
             play::pad_settings();
             darner_hle::modules::gameinput::monitor_pads(seconds);
+            Ok(())
+        }
+        #[cfg(windows)]
+        Command::PlayDefaults => {
+            play::print_defaults();
             Ok(())
         }
         #[cfg(windows)]
@@ -915,6 +984,22 @@ mod tests {
         &["translate", "synthetic-input", "--warm", "synthetic-hashes"],
         &["shaders", "synthetic-input"],
     ];
+
+    /// #324: options with no command are play's; a command or a look at the
+    /// help is left as it is.
+    #[cfg(windows)]
+    #[test]
+    fn options_alone_are_plays() {
+        let with = |a: &[&str]| -> Vec<String> {
+            super::with_play(a.iter().map(Into::into).collect()).iter().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        assert_eq!(with(&["darner"]), ["darner", "play"]);
+        assert_eq!(with(&["darner", "--set", "DARNER_X=1"]), ["darner", "play", "--set", "DARNER_X=1"]);
+        assert_eq!(with(&["darner", "play", "--set", "DARNER_X=1"]), ["darner", "play", "--set", "DARNER_X=1"]);
+        assert_eq!(with(&["darner", "--help"]), ["darner", "--help"]);
+        assert_eq!(with(&["darner", "preload"]), ["darner", "preload"]);
+        assert!(Cli::try_parse_from(with(&["darner", "--set", "DARNER_TEX_PARK_MAX_MB=3072"])).is_ok());
+    }
 
     fn parse_shader_jobs(args: &[&str], job_args: &[&str]) -> Result<Option<usize>, clap::Error> {
         let cli = Cli::try_parse_from(

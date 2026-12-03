@@ -206,6 +206,45 @@ pub fn port_constants_on() -> bool {
 #[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
+mod heap_twin;
+#[cfg(windows)]
+mod marks;
+
+/// The graphics heap of the build that runs (`darner-game`'s
+/// `GraphicsHeap`), given before the title runs: with `DARNER_HEAP_TWIN=1`
+/// the heap the title asks for with allocation type `kind` and `total` bytes
+/// becomes private memory, and its bytes after `prefix` get a twin in the
+/// card's memory (`heap_twin`). Without this, the switch does nothing.
+#[cfg(windows)]
+pub fn heap_twin_layout(total: usize, prefix: usize, kind: u32) {
+    heap_twin::set_layout(heap_twin::Layout { total, prefix, kind });
+}
+
+/// With `DARNER_HEAP_TWIN=1` and the build's heap known: the allocation type
+/// and size of the reservation `xmem` makes private memory (`None`: the
+/// heap is reserved as always).
+#[cfg(windows)]
+pub fn heap_twin_wanted() -> Option<(u32, usize)> {
+    heap_twin::wanted().map(|l| (l.kind, l.total))
+}
+
+/// The title's graphics heap is private memory the kernel watches at
+/// `[at, at + len)` (`xmem`, [`heap_twin_wanted`]): its twin is made.
+#[cfg(windows)]
+pub fn title_heap_private(at: usize, len: usize) {
+    heap_twin::heap_private(at, len);
+}
+
+/// `DARNER_CBV_ALIGN` (experimental, off by default): 0 nothing; 1 the
+/// title's pool constant buffers at 256 bytes; 2 those and its per-view and
+/// material constants. Only with `DARNER_HEAP_TWIN=1` (else 0, said once):
+/// the buffers so placed are read where the title wrote them, in the heap's
+/// twin.
+#[cfg(windows)]
+pub fn cbv_align_level() -> u32 {
+    heap_twin::cbv_align_level()
+}
+#[cfg(windows)]
 mod land;
 pub mod list;
 pub mod object;
@@ -224,7 +263,7 @@ pub mod query;
 pub mod queue;
 #[cfg(windows)]
 pub mod remote;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(all(windows, any(feature = "diagnostics", feature = "record")))]
 pub mod replay;
 #[cfg(windows)]
 mod residency;
@@ -251,6 +290,8 @@ pub mod memcalls;
 #[cfg(windows)]
 mod pairmiss;
 #[cfg(windows)]
+pub mod stream_retire;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod tiles;
@@ -265,10 +306,12 @@ pub mod signature;
 pub mod start_notice;
 #[cfg(windows)]
 pub mod streamline;
+pub mod title_window;
 #[cfg(windows)]
 pub mod upscale_fallback;
 #[cfg(windows)]
 mod sharpen;
+mod stall;
 mod switch;
 mod hot;
 // Also in builds with the `ab` feature alone (A/B in a release build).
@@ -314,6 +357,13 @@ mod root_args;
 
 #[cfg(windows)]
 pub use host::on_failure;
+/// Host HDR display luminance `[min, max, max_full_frame]` in nits when `DARNER_HDR=1`.
+#[cfg(windows)]
+pub use host::hdr_display_info;
+#[cfg(not(windows))]
+pub fn hdr_display_info() -> Option<[f32; 3]> {
+    None
+}
 pub use host::log_defrag_counters;
 
 /// Drops spare D3D12 upload scratch buffers to reclaim Windows committed memory.
@@ -397,7 +447,7 @@ fn world_reached(before: u64, drawn: u64) -> bool {
 }
 
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_committed, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use shadow::{
     title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_protection, title_memory_write_combined,
